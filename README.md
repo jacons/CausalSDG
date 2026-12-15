@@ -1,6 +1,6 @@
 # CausalSDG
 
-![CausalSDG: gender affects working hours and sector affects skills; each column of the generated table is a node of the graph](https://raw.githubusercontent.com/jacons/CausalSDG/main/assets/banner.png)
+![CausalSDG: a causal graph where age, education and sector affect experience and skills, which affect seniority and salary](https://raw.githubusercontent.com/jacons/CausalSDG/main/assets/banner.png)
 
 Generate synthetic tabular data from a causal graph.
 
