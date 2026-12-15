@@ -49,8 +49,10 @@ pytest
 To use the library in another project without cloning it:
 
 ```bash
-pip install git+https://github.com/jacons/CausalSDG.git
+pip install causalsdg-scm
 ```
+
+The package is called `causalsdg-scm` on PyPI, and you import it as `causal_sdg`.
 
 ## Example
 
