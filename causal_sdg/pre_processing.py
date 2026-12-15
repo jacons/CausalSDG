@@ -1,18 +1,9 @@
-"""
-================================================================================
-Author: Andrea Iommi
-Code Ownership:
-    - All Python source code in this file is written solely by the author.
-Documentation Notice:
-    - All docstrings and inline documentation are written by ChatGPT,
-      but thoroughly checked and approved by the author for accuracy.
-================================================================================
-"""
+"""Processing functions for the training data."""
 
 from typing import List, Union
 
+import numpy as np
 from numpy import ndarray
-from numpy.random import choice
 
 from .processing import ProcessingFunction
 
@@ -63,5 +54,5 @@ class ShrinkFeatureProcessing(ProcessingFunction):
             A randomly sampled category if `x` equals `shrink`; otherwise, returns the original value.
         """
         if x in self.shrink:
-            return str(choice(self.categories, p=self.p, size=1)[0])
+            return self.categories[np.random.choice(len(self.categories), p=self.p)]
         return x

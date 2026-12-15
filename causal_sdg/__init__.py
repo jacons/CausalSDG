@@ -1,37 +1,37 @@
-from .cpt import CPTData, PTData
+"""Tabular synthetic data from structural causal models."""
+
 from .causal_mechanisms import (
-    CustomMechanism,
-    StochasticMechanismFromDict,
     ConditionalMechanismFromDict,
+    CustomMechanism,
     List2NominalMechanism,
+    StochasticMechanismFromDict,
 )
-from .processing import AbstractFunction, ProcessingFunction, FunctionApplying
-from .pre_processing import ShrinkFeatureProcessing
+from .cpt import CPTData, PTData
+from .evaluation import fidelity_report, two_sample_test
+from .fairness import demographic_parity, normalized_discounted_difference
+from .functions import exponential_tilting, make_dist_from_dataframe, make_dist_from_dataframe2, move_dist_mass
+from .generator import CausalGenerator
 from .post_processing import (
-    YearExpProcessing,
     AgeProcessing,
-    ReplacementProcessing,
-    Str2ListProcessing,
     ProcessingCompose,
     RandomProficiency,
+    ReplacementProcessing,
+    Str2ListProcessing,
+    YearExpProcessing,
 )
-from .functions import (
-    two_sample_test,
-    make_dist_from_dataframe2,
-    exponential_tilting,
-    move_dist_mass,
-)
-from .generator import CausalGenerator
+from .pre_processing import ShrinkFeatureProcessing
+from .processing import FunctionApplying, ProcessingFunction
+
+__version__ = "0.2.0"
 
 __all__ = [
-    "CPTData", "PTData",
-    "CustomMechanism", "StochasticMechanismFromDict",
-    "ConditionalMechanismFromDict", "List2NominalMechanism",
-    "AbstractFunction", "ProcessingFunction", "FunctionApplying",
-    "ShrinkFeatureProcessing",
-    "YearExpProcessing", "AgeProcessing", "ReplacementProcessing",
-    "Str2ListProcessing", "ProcessingCompose", "RandomProficiency",
-    "two_sample_test", "make_dist_from_dataframe2",
-    "exponential_tilting", "move_dist_mass",
     "CausalGenerator",
+    "CPTData", "PTData",
+    "CustomMechanism", "StochasticMechanismFromDict", "ConditionalMechanismFromDict", "List2NominalMechanism",
+    "make_dist_from_dataframe", "make_dist_from_dataframe2", "exponential_tilting", "move_dist_mass",
+    "fidelity_report", "two_sample_test",
+    "demographic_parity", "normalized_discounted_difference",
+    "FunctionApplying", "ProcessingFunction", "ProcessingCompose",
+    "ShrinkFeatureProcessing", "YearExpProcessing", "AgeProcessing", "ReplacementProcessing",
+    "Str2ListProcessing", "RandomProficiency",
 ]

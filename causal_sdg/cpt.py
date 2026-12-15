@@ -1,448 +1,159 @@
+"""Probability tables for categorical variables."""
+
+import copy
 import warnings
-from typing import List, Dict, Tuple, Union, Literal
+from typing import Dict, Hashable, List, Literal, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from numpy import ndarray, zeros
+from numpy import ndarray
 from pandas import DataFrame
 
+from ._sampling import race_winners
 
-def _sums_to_one(dist: ndarray) -> bool:
-    # np.random.choice rejects anything further from 1 than this
-    return bool(np.isclose(np.sum(dist), 1.0, rtol=0, atol=np.sqrt(np.finfo(float).eps)))
+Category = Union[str, int, float, bool]
+FillMissing = Literal["zero", "uniform"]
 
 
-class PTData:
+class CPTData:
     """
-    A class representing a Probability Table (PT) for categorical variables.
+    Conditional probability table P(Y | parents).
 
-    Attributes:
-    -----------
-    pt : Dict[Tuple[str, ...], np.ndarray]
-        probability vector
+    Parameters
+    ----------
+    cpt : dict
+        Maps each parent configuration (a tuple) to the probabilities of `y_categories`. A row must sum to 1, or be
+        all zeros to say "no data for this configuration".
+    y_categories : list
+        Values of Y. Their types reach the generated data unchanged: integers stay integers.
+    marginal_on : int, optional
+        Position of one parent in the key. When a configuration is missing, the table falls back to
+        P(Y | that parent), computed as the plain average of the matching rows.
 
-    y_categories : List[str|int|float]
-        List of categories for the dependent variable Y.
+    Example
+    -------
+    >>> table = CPTData({("F",): [0.6, 0.4], ("M",): [0.2, 0.8]}, y_categories=[20, 40])
+    >>> table.get_probability(("F",), 20)
+    0.6
 
-    is_valid : bool
-        Indicates whether the provided PT structure is valid (values conform to expected formats).
-
-    Example:
-    --------
-        pt_data = PTData(
-            cpt={
-                (,): np.array([0.4, 0.6]),
-            },
-            y_categories=["horse", "cat"]
-        )
+    DoWhy passes the parents of a node in alphabetical order, so keys must follow that order too.
     """
 
-    def __init__(self, cpt: Dict[Tuple, Union[ndarray, List[float]]], y_categories: List[Union[str, int, float]]):
+    def __init__(self, cpt: Dict[Tuple[Hashable, ...], Union[ndarray, Sequence[float]]],
+                 y_categories: Sequence[Category], marginal_on: int = None):
+        self.cpt = {key: np.asarray(row, dtype=float) for key, row in cpt.items()}
+        self.y_categories = list(y_categories)
+        self._validate()
 
-        self.cpt = {k: np.asarray(v, dtype=float) if isinstance(v, (list, ndarray)) else v
-                    for k, v in cpt.items()}
+        self.idx_feature = marginal_on
+        self.marginalized_cpt = None if marginal_on is None else self.marginal_on(marginal_on)
 
-        self.y_categories = y_categories
-        self._dim_input = None
+    def _validate(self) -> None:
+        if not self.cpt:
+            raise ValueError("The table has no rows.")
+        if len(set(self.y_categories)) != len(self.y_categories):
+            raise ValueError("y_categories contains duplicates.")
 
-        self.is_valid = self.check_distribution_validity()
-        self._dim_output = len(y_categories)
+        for key, row in self.cpt.items():
+            if not isinstance(key, tuple):
+                raise ValueError(f"Keys must be tuples, got {key!r}. For a single parent write ({key!r},).")
+            if len(key) != self.get_dim_input():
+                raise ValueError(f"All keys must have the same length, but {key} differs from the first one.")
+            if row.shape != (len(self.y_categories),):
+                raise ValueError(f"Row {key} has shape {row.shape}, expected {len(self.y_categories)} probabilities.")
+            if not (row >= 0).all():  # also catches NaN
+                raise ValueError(f"Row {key} contains negative or missing probabilities.")
+            if not (np.isclose(row.sum(), 1, rtol=0, atol=1e-8) or row.sum() == 0):
+                raise ValueError(f"Row {key} sums to {row.sum()}, expected 1 (or 0 for no data).")
 
-    def __repr__(self):
-        """
-        Returns a human-readable string representation of the CPT.
-        """
-        return f"CPTData(cpt={self.cpt}, y_categories={self.y_categories})"
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(cpt={self.cpt}, y_categories={self.y_categories})"
 
-    def __str__(self):
-        output = "Conditional Probability Table:\n"
-        output += f"  Dependent Variable Categories: {self.y_categories}\n"
-        output += "  Probabilities:\n"
-        for conditions, probabilities in self.cpt.items():
-            output += f"    P(Y | {', '.join(conditions)}) = {probabilities}\n"
-        return output
+    def __str__(self) -> str:
+        return self.to_dataframe().to_string()
 
-    def __len__(self):
-        """
-        Returns the number of parent configurations in the CPT.
-        """
+    def __len__(self) -> int:
         return len(self.cpt)
 
-    def copy(self) -> 'PTData':
-        return PTData(cpt={k: v.copy() for k, v in self.cpt.items()},
-                      y_categories=self.y_categories.copy())
+    def copy(self) -> "CPTData":
+        return copy.deepcopy(self)
 
-    def check_distribution_validity(self) -> bool:
-        """
-        Validates the structure and consistency of the CPT.
+    def get_dim_input(self) -> int:
+        """Number of parent variables."""
+        return len(next(iter(self.cpt)))
 
-        Returns:
-        --------
-        bool
-            True if the CPT is valid, False otherwise
-
-        Prints:
-        -------
-        Error messages are printed if invalid formats or distributions are detected.
-        """
-
-        if len(self.cpt) != 1:
-            print(f"CPT must have only one key, but found {len(self.cpt)} keys.")
-            return False
-
-        if self.cpt.get(tuple()) is None:
-            print("CPT must have a key with an empty tuple.")
-            return False
-        if not isinstance(self.cpt[tuple()], ndarray):
-            print("CPT value must be a numpy array.")
-            return False
-        if len(self.cpt[tuple()]) != len(self.y_categories):
-            print("CPT value length must match the number of categories.")
-            return False
-        if not _sums_to_one(self.cpt[tuple()]):
-            print("CPT value must sum to 1.0.")
-            return False
-
-        self._dim_input = len(list(self.cpt.keys())[0])
-        return True
-
-    def get_probability(self, X: Tuple[str, ...], Y: str) -> float:
-        """
-        Returns the probability of Y given parent configuration X.
-
-        Parameters:
-        -----------
-        X : Tuple[str, ...]
-            A specific parent configuration.
-
-        Y : str
-            The category of the dependent variable.
-
-        Returns:
-        --------
-        float
-            The conditional probability P(Y | X).
-
-        Raises:
-        -------
-        KeyError:
-            If `X` is not in the CPT or `Y` is not in the category list.
-        """
+    def get_probability(self, X: Tuple, Y: Category) -> float:
+        """P(Y | X). Raises KeyError if the configuration or the category is not in the table."""
         if X not in self.cpt:
             raise KeyError(f"Conditions '{X}' not found in the CPT.")
         if Y not in self.y_categories:
             raise KeyError(f"Category '{Y}' not found in y_categories.")
+        return float(self.cpt[X][self.y_categories.index(Y)])
 
-        category_index = self.y_categories.index(Y)
-        return float(self.cpt[X][category_index])
-
-    def get_distribution(self, X: Tuple[str, ...]) -> ndarray:
-        # Returns the probability distribution over the variable Y,
-        return self.cpt[X]
-
-    def get_dim_input(self) -> int:
-        # Returns the number of parent variables (dimensions) in the CPT.
-        return self._dim_input
-
-    def get_dim_output(self) -> int:
-        # Returns the number of categories (dimensions) for the dependent variable Y.
-        return self._dim_output
-
-    def to_dataframe(self) -> DataFrame:
-        # Converts the CPT to a pandas DataFrame for easier visualization and manipulation.
-        dt = (pd.DataFrame(self.cpt)
-        .T
-        .rename(columns={i: v for i, v in enumerate(self.y_categories)})
-        .sort_index()[sorted(self.y_categories)]
-        )
-        return dt
-
-    def sample(self, X: Tuple[str, ...], elements: int = 1) -> List[Union[str, int, float]]:
+    def get_distribution(self, X: Tuple, fill_missing: FillMissing = "zero", verbose: bool = False) -> ndarray:
         """
-        Samples elements from the conditional probability distribution given a parent configuration.
+        Probabilities of `y_categories` given X.
 
-        Parameters:
-        -----------
-        X : Tuple[str, ...]
-            A tuple representing a specific configuration of parent variables
-
-        elements : int, default=1
-            The number of elements to sample from the distribution.
-        """
-
-        if X is None:
-            raise ValueError("X cannot be None")
-        if elements < 1:
-            raise ValueError("elements must be greater than 0")
-
-        dist = self.get_distribution(X=X)
-        elements = min(elements, np.count_nonzero(dist))
-        if elements == 0:
-            return []
-
-        value = np.random.choice(self.y_categories, p=dist, size=elements, replace=False)
-        return value.tolist()
-
-
-class CPTData(PTData):
-    """
-    A class representing a Conditional Probability Table (CPT) for categorical variables.
-
-    Attributes:
-    -----------
-    cpt : Dict[Tuple[str, ...], np.ndarray]
-        Dictionary mapping parent configurations (as tuples of strings) to probability vectors
-        over the dependent variable's categories.
-
-    y_categories : List[str|int|float]
-        List of categories for the dependent variable Y.
-
-    is_valid : bool
-        Indicates whether the provided CPT structure is valid (keys and values conform to expected formats).
-
-    idx_feature : Optional[int]
-        If specified, indicates which feature (index in the condition tuple) was marginalized.
-
-    marginalized_cpt : Optional[CPTData]
-        A secondary CPTData object holding the marginalized table if `marginal_on` was used.
-
-    Example:
-    --------
-        cpt_data = CPTData(
-            cpt={
-                ("a",): np.array([0.4, 0.6]),
-                ("b",): np.array([0, 1.0])
-            },
-            y_categories=["horse", "cat"]
-        )
-    """
-
-    def __init__(self, cpt: Dict[Tuple[str, ...], Union[ndarray, List[float]]],
-                 y_categories: List[Union[str,int,float]],
-                 marginal_on: int = None):
-        """
-        Initializes the Conditional Probability Table (CPT).
-
-        Parameters:
-        -----------
-        cpt : Dict[Tuple[str, ...], np.ndarray]
-            A mapping from parent configurations (tuples of strings) to probability vectors (ndarray).
-            Each vector must have the same length as `y_categories` and sum to 1 (or be all zeros).
-
-        y_categories : List[str]
-            A list of categories for the dependent variable Y.
-        """
-        super().__init__(cpt=cpt, y_categories=y_categories)
-
-        if isinstance(marginal_on, int) and marginal_on >= 0:
-            self.idx_feature = marginal_on
-            self.marginalized_cpt = self.marginal_on(idx_feature=marginal_on)
-        else:
-            self.idx_feature = None
-            self.marginalized_cpt = None
-
-    def marginal_on(self, idx_feature: int) -> 'CPTData':
-        """
-        Marginalizes the CPT with respect to the feature at the given index in the parent configuration tuple.
-
-        Parameters:
-        -----------
-        idx_feature : int
-            Index of the feature in the parent configuration tuple to marginalize over.
-
-        Returns:
-        --------
-        CPTData
-            A new CPTData object representing the marginalized distribution P(Y | parent[idx_feature]).
-        """
-        tmp = {}
-
-        for k, v in self.cpt.items():
-            if k[idx_feature] not in tmp:
-                tmp[k[idx_feature]] = v.copy()
-            else:
-                tmp[k[idx_feature]] += v
-
-        # normalize to 1 -> build a probability distribution
-        tmp = {(k,): v / s if (s := v.sum()) else v for k, v in tmp.items()}
-        return CPTData(cpt=tmp, y_categories=self.y_categories.copy())
-
-    def copy(self) -> 'CPTData':
-        return CPTData(cpt={k: v.copy() for k, v in self.cpt.items()},
-                       y_categories=self.y_categories.copy(),
-                       marginal_on=self.idx_feature)
-
-    def get_distribution(self,
-                         X: Tuple[str, ...],
-                         fill_missing: Literal["zero", "uniform"] = "zero",
-                         verbose: bool = False) -> ndarray:
-        """
-        Returns the conditional probability distribution over the dependent variable Y,
-        given a configuration of parent variables X.
-
-        Parameters:
-        -----------
-        X : Tuple[str, ...]
-            A tuple representing a specific configuration of parent variables
-
-        fill_missing : Literal["zero", "uniform"], default="zero"
-            Specifies the strategy to use when the provided configuration `X`
-            is not found in the CPT or maps to a zero vector:
-
-            - "zero": returns a vector of zeros.
-            - "uniform": returns a uniform distribution over the categories of Y.
-
-            If the CPT was initialized with a marginalization index (`marginal_on`),
-            and the value at that index exists in the marginalized CPT, that distribution
-            will be used instead of the fallback.
-
-        verbose : bool, default=False
-            If True, emits a warning when the configuration `X` is not found
-            and a fallback distribution is returned.
-
-        Returns:
-        --------
-        ndarray
-            A 1D NumPy array representing the probability distribution over the categories of Y.
-            The ordering of values corresponds to the `y_categories` attribute.
-
-        Examples:
-        ---------
-        cpt = {
-            ("sunny",): np.array([0.7, 0.3]),
-             ("rainy",): np.array([0.2, 0.8])
-        }
-        cpt_data = CPTData(cpt, y_categories=["go_out", "stay_in"])
-        cpt_data.get_distribution(("sunny",))
-        array([0.7, 0.3])
-
-        cpt_data.get_distribution(("cloudy",), fill_missing="uniform")
-        array([0.5, 0.5])
-
-        Raises:
-        -------
-        None
-
-        Notes:
-        ------
-        This method is robust to missing keys and zero-sum vectors in the CPT.
-        If a marginalization index is provided, it attempts to return a fallback
-        marginal distribution before using the specified `fill_missing` strategy.
+        If X is missing (or its row is all zeros) the marginal table is tried first, then `fill_missing` decides
+        between a vector of zeros and a uniform distribution. `verbose` emits a warning for each fallback.
         """
         if fill_missing not in ("zero", "uniform"):
             raise ValueError("fill_missing must be either 'zero' or 'uniform'.")
 
-        if X not in self.cpt or self.cpt[X].sum() == 0:
+        row = self.cpt.get(X)
+        if row is not None and row.any():
+            return row
 
-            if self.idx_feature is not None and self.marginalized_cpt is not None:
-                if verbose:
-                    warnings.warn(message=f"{X} not found in the CPT, returning marginalized distribution on "
-                                          f"'{X[self.idx_feature]}'.")
-
-                return self.marginalized_cpt.get_distribution(X=(X[self.idx_feature],),
-                                                              fill_missing=fill_missing,
-                                                              verbose=verbose)
-
+        if self.marginalized_cpt is not None:
             if verbose:
-                warnings.warn(message=f"{X} not found in the CPT, returning '{fill_missing}' vector.")
+                warnings.warn(f"{X} not found in the CPT, returning marginalized distribution on "
+                              f"'{X[self.idx_feature]}'.")
+            return self.marginalized_cpt.get_distribution((X[self.idx_feature],), fill_missing, verbose)
 
-            length = len(self.y_categories)
-            dist = np.full(length, 1.0 / length) if fill_missing == "uniform" else zeros(length)
-
-        else:
-            dist = self.cpt[X]
-
-        return dist
-
-    def check_distribution_validity(self, verbose: bool = False) -> bool:
-        """
-        Validates the structure and consistency of the CPT.
-
-        Returns:
-        --------
-        bool
-            True if the CPT is valid, False otherwise
-
-        Prints:
-        -------
-        Error messages are printed if invalid formats or distributions are detected.
-
-        A valid CPT satisfies:
-        - All keys are tuples of strings.
-        - Each value is a numpy array of probabilities.
-        - Arrays are of the same length as `y_categories`.
-        - Each array sums to 1.0 or is entirely zero (to represent missing/no data).
-        """
-        zero_dist, only_one_dist = 0, 0
-
-        for k, v in self.cpt.items():
-            # Validate key type: must be a tuple of strings
-            if not isinstance(k, tuple) or not all(isinstance(ki, str) for ki in k):
-                print(f"All keys must be tuples of strings. {k}")
-                return False
-
-            # Validate value type: must be (list, np.ndarray) pair with proper dimensions
-            if not isinstance(v, ndarray):
-                print(f"All arrays must be numpy arrays. Key : {k}")
-                return False
-
-            if len(v) != len(self.y_categories):
-                print(f"All arrays must have the same length. Key :{k}")
-                return False
-
-            if not (_sums_to_one(v) or np.isclose(np.sum(v), 0)):
-                print(f"Invalid distribution format or probabilities do not sum to 1. Key : {k}")
-                return False
-            zero_dist += 1 if np.isclose(np.sum(v), 0) else 0
-            only_one_dist += 1 if np.count_nonzero(v) == 1 else 0
         if verbose:
-            print("Zero distribution :", zero_dist, "on", len(self.cpt.items()))
-            print("Only one element distribution", only_one_dist, "on", len(self.cpt.items()))
+            warnings.warn(f"{X} not found in the CPT, returning '{fill_missing}' vector.")
+        size = len(self.y_categories)
+        return np.full(size, 1 / size) if fill_missing == "uniform" else np.zeros(size)
 
-        self._dim_input = len(list(self.cpt.keys())[0])
-        return True
+    def marginal_on(self, idx_feature: int) -> "CPTData":
+        """P(Y | parent at position `idx_feature`), giving the same weight to each matching row."""
+        totals = {}
+        for key, row in self.cpt.items():
+            parent = (key[idx_feature],)
+            totals[parent] = totals.get(parent, 0) + row
+        return CPTData({k: row / (row.sum() or 1) for k, row in totals.items()}, self.y_categories)
 
-    def sample(self,
-               X: tuple[str, ...],
-               elements: int = 1,
-               fill_missing: Literal["zero", "uniform"] = "zero",
-               verbose: bool = False) -> List[Union[str, int, float]]:
-        """
-        Samples elements from the conditional probability distribution given a parent configuration.
-
-        Parameters:
-        -----------
-        X : Tuple[str, ...]
-            A tuple representing a specific configuration of parent variables
-
-        elements : int, default=1
-            The number of elements to sample from the distribution.
-
-        fill_missing : Literal["zero", "uniform"], default="zero"
-            Specifies the strategy to use when the provided configuration `X`
-            is not found in the CPT or maps to a zero vector:
-
-            - "zero": returns a vector of zeros.
-            - "uniform": returns a uniform distribution over the categories of Y.
-
-            If the CPT was initialized with a marginalization index (`marginal_on`),
-            and the value at that index exists in the marginalized CPT, that distribution
-            will be used instead of the fallback.
-
-        verbose : bool, default=False
-            If True, emits a warning when the configuration `X` is not found
-            and a fallback distribution is returned.
-        """
-
-        if X is None:
-            raise ValueError("X cannot be None")
+    def sample(self, X: Tuple = (), elements: int = 1, fill_missing: FillMissing = "zero",
+               verbose: bool = False) -> List[Category]:
+        """Draw up to `elements` distinct categories given X."""
         if elements < 1:
             raise ValueError("elements must be greater than 0")
+        p = self.get_distribution(X, fill_missing, verbose)[None, :]
+        winners, = race_winners(p, np.random.exponential(size=p.shape), np.array([elements]))
+        return [self.y_categories[j] for j in winners]
 
-        dist = self.get_distribution(X=X, fill_missing=fill_missing, verbose=verbose)
-        elements = min(elements, np.count_nonzero(dist))
-        if elements == 0:
-            return []
+    def to_dataframe(self) -> DataFrame:
+        """One row per parent configuration, one column per category."""
+        index = pd.MultiIndex.from_tuples(self.cpt) if self.get_dim_input() else None
+        return DataFrame(np.stack(list(self.cpt.values())), index=index, columns=self.y_categories)
 
-        value = np.random.choice(self.y_categories, p=dist, size=elements, replace=False)
-        return value.tolist()
+
+class PTData(CPTData):
+    """
+    Probability table P(Y) for a variable without parents. The only key is the empty tuple.
+
+    Example
+    -------
+    >>> PTData({(): [0.4, 0.6]}, y_categories=["horse", "cat"]).get_probability((), "cat")
+    0.6
+    """
+
+    def __init__(self, cpt: Dict[Tuple, Union[ndarray, Sequence[float]]], y_categories: Sequence[Category]):
+        super().__init__(cpt, y_categories)
+
+    def _validate(self) -> None:
+        super()._validate()
+        if list(self.cpt) != [()]:
+            raise ValueError("A PTData table must have the empty tuple () as its only key.")
+        if not self.cpt[()].any():
+            raise ValueError("The probabilities must sum to 1.")

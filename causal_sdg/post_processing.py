@@ -1,20 +1,10 @@
-"""
-================================================================================
-Author: Andrea Iommi
-Code Ownership:
-    - All Python source code in this file is written solely by the author.
-Documentation Notice:
-    - All docstrings and inline documentation are written by ChatGPT,
-      but thoroughly checked and approved by the author for accuracy.
-================================================================================
-"""
+"""Processing functions for the generated data."""
 
-import ast
 from typing import List, Union, Any, Callable
 
 import numpy as np
 
-from .processing import ProcessingFunction
+from .processing import ProcessingFunction, as_list
 
 
 class YearExpProcessing(ProcessingFunction):
@@ -147,6 +137,7 @@ class ReplacementProcessing(ProcessingFunction):
         except TypeError:
             return self.replacement()
 
+
 class Str2ListProcessing(ProcessingFunction):
     """
     Converts a list-like value into an actual list.
@@ -183,28 +174,11 @@ class Str2ListProcessing(ProcessingFunction):
 
         self.take_first = take_first
 
-    def transform(self, x: str) -> List[str]:
-
-        if isinstance(x, list):
-            to_list = x
-        elif isinstance(x, tuple):
-            to_list = list(x)
-        elif isinstance(x, str):
-            try:
-                parsed = ast.literal_eval(x)
-            except (ValueError, SyntaxError):
-                parsed = x
-
-            if isinstance(parsed, list):
-                to_list = parsed
-            elif isinstance(parsed, tuple):
-                to_list = list(parsed)
-            else:
-                to_list = [parsed]
-        else:
-            raise ValueError("Input must be of type str, list or tuple")
-
-        return (to_list[0] if len(to_list) > 0 else None) if self.take_first else to_list
+    def transform(self, x: Any) -> Any:
+        items = as_list(x)
+        if self.take_first:
+            return items[0] if items else None
+        return items
 
 
 class ProcessingCompose(ProcessingFunction):
@@ -277,4 +251,4 @@ class RandomProficiency(ProcessingFunction):
         super().__init__(feature_name, apply_on, replace)
 
     def transform(self, x: List[str]) -> dict[str, float]:
-        return {i: np.random.choice([0.25, 0.50, 0.75, 1]) for i in x}
+        return {i: float(np.random.choice([0.25, 0.50, 0.75, 1])) for i in x}

@@ -1,275 +1,152 @@
-"""
-================================================================================
-Author: Andrea Iommi
-Code Ownership:
-    - All Python source code in this file is written solely by the author.
-Documentation Notice:
-    - All docstrings and inline documentation are written by ChatGPT,
-      but thoroughly checked and approved by the author for accuracy.
-================================================================================
-"""
+"""Synthetic data generator built on a structural causal model."""
 
 import json
 import warnings
 from pathlib import Path
-from typing import Tuple, Union, List, Dict, Literal, Callable
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
+import cloudpickle
+import networkx as nx
+import numpy as np
 import pandas as pd
 from dowhy import gcm
 from dowhy.gcm import StructuralCausalModel
 from dowhy.gcm.auto import AssignmentQuality, assign_causal_mechanisms
-from dowhy.gcm.causal_mechanisms import StochasticModel, FunctionalCausalModel
+from dowhy.gcm.causal_mechanisms import FunctionalCausalModel, StochasticModel
 from dowhy.gcm.falsify import falsify_graph
-from networkx.classes import DiGraph
+from dowhy.graph import get_ordered_predecessors
+from numpy import ndarray
 from pandas import DataFrame
 
+from ._sampling import seeded
+from .causal_mechanisms import ConditionalMechanismFromDict, _object_array, counterfactual_values
 from .processing import FunctionApplying
-from .causal_mechanisms import ConditionalMechanismFromDict
 
 Mechanism = Union[StochasticModel, FunctionalCausalModel]
+Interventions = Dict[str, Callable[[Any], Any]]
 
 
 class CausalGenerator:
     """
-    A synthetic data generator that uses a structural causal model (SCM) for generating data
-    optionally applies post-processing transformations and supports model evaluation and falsification.
+    Generates tabular data from a causal graph.
 
-    Attributes:
-    -----------
-    causal_model : gcm.StructuralCausalModel
-        The structural causal model representing the underlying data-generating process.
+    Each node of the graph is a column. `auto_fit` or `custom_fit` attach a causal mechanism to every node, then
+    `sample` draws rows, `sample(interventions=...)` simulates do(X = x) and `counterfactual` answers
+    "what would this row have been if...".
 
-    direct_graph : DiGraph
-        A directed acyclic graph (DAG) that encodes causal dependencies between variables.
-
-    pre_processing : FunctionApplying
-        A container of transformation functions applied to the training dataset before
-        fitting the causal model. Useful for cleaning, imputing, or augmenting real data
-        prior to modeling.
-
-    post_processing : FunctionApplying
-        A container of transformation functions applied after synthetic data is generated.
-        These transformations may add derived features, apply formatting, or replace variables.
+    Parameters
+    ----------
+    direct_graph : networkx.DiGraph
+        Directed acyclic graph with the causal assumptions.
+    pre_processing : FunctionApplying, optional
+        Functions applied to the training data before fitting.
+    post_processing : FunctionApplying, optional
+        Functions applied to the generated data.
     """
 
-    def __init__(self, direct_graph: DiGraph, pre_processing: FunctionApplying = None,
+    def __init__(self, direct_graph: nx.DiGraph, pre_processing: FunctionApplying = None,
                  post_processing: FunctionApplying = None):
-        """
-        Initializes the generator with a causal model and optional post-processing function.
-
-        Parameters:
-        -----------
-        direct_graph : DiGraph
-            The directed acyclic graph representing causal relationships between variables.
-
-        pre_processing : FunctionApplying, optional
-            A collection of transformation functions to apply to the training dataset before
-            model fitting. Defaults to an empty set of functions.
-
-        post_processing : FunctionApplying, optional
-            A collection of transformation functions to apply to each generated sample
-            after data generation. Defaults to an empty set of functions.
-        """
-        # dowhy stores the mechanisms on the graph nodes: copy it so generators don't share them
+        # DoWhy stores the mechanisms on the graph nodes: copy it so generators don't share them
         self.causal_model = StructuralCausalModel(direct_graph.copy())
         self.direct_graph = direct_graph
+        self.pre_processing = pre_processing or FunctionApplying()
+        self.post_processing = post_processing or FunctionApplying()
 
-        self.pre_processing = FunctionApplying() if pre_processing is None else pre_processing
-        self.post_processing = FunctionApplying() if post_processing is None else post_processing
+    # ------------------------------------------------------------------ fitting
 
     def apply_processing(self, dataset: DataFrame, processing: FunctionApplying,
                          exclude: List[str] = None) -> DataFrame:
+        """Apply a collection of processing functions to a dataset and return the new dataset."""
+        return processing.transform(dataset, exclude)
+
+    def auto_fit(self, dataset: DataFrame, seed: int = None) -> Tuple:
         """
-        Applies a collection of transformation functions to a dataset, handling both augmentation
-        and in-place replacement of columns based on the configuration of each function.
+        Let DoWhy choose a mechanism for each node by cross-validation, then fit all of them.
 
-        Parameters:
-        -----------
-        dataset : DataFrame
-            The dataset to be transformed.
-
-        processing : FunctionApplying
-            An object containing one or more transformation functions to apply row-wise.
-
-        exclude: List[str], optional
-            A list of column names to exclude from the transformation process. Defaults to None.
-        Returns:
-        --------
-        DataFrame
-            The transformed dataset, possibly with new columns added and/or original columns replaced
-            according to the transformation logic.
-
-        Notes:
-        ------
-        - Each transformation function is applied row-wise.
-        - If a function has `replace=True`, the column(s) it depends on will be removed and the new
-          column will be renamed to the original name.
+        Returns the summary of the choice and the evaluation of the fitted model.
         """
-        if exclude is None:
-            exclude = []
+        with seeded(seed):
+            dataset = self.pre_processing.transform(dataset)
+            summary = assign_causal_mechanisms(
+                causal_model=self.causal_model,
+                based_on=dataset[list(self.direct_graph.nodes)],
+                quality=AssignmentQuality.BETTER,
+                override_models=True,
+            )
+            evaluation = gcm.fit(self.causal_model, dataset, return_evaluation_summary=True)
+        return summary, evaluation
 
-        active_functions = {
-            name: function for name, function in processing.functions.items()
-            if name not in exclude and function.feature_name not in exclude
-        }
-        if not active_functions:
-            return dataset.copy()
-
-        # column by column: dataset.apply(axis=1) builds a Series per row and is ~20x slower
-        processed = pd.DataFrame({
-            f.feature_name: [f.transform(*args) for args in zip(*(dataset[c] for c in f.apply_on))]
-            for f in active_functions.values()
-        }, index=dataset.index)
-        renames = {f.feature_name: f.apply_on[0] for f in active_functions.values() if f.replace}
-        # drop the sources before concatenating: feature_name may equal the column it replaces
-        processed = processed.rename(columns=renames)
-        processed = processed.loc[:, ~processed.columns.duplicated(keep="last")]
-        return pd.concat([dataset.drop(columns=list(renames.values())), processed], axis=1)
-    
-    def auto_fit(self, dataset: DataFrame) -> Tuple:
+    def custom_fit(self, dataset: Optional[DataFrame], causal_mechanisms: Dict[str, Mechanism],
+                   return_evaluation_summary: bool = False, seed: int = None) -> Tuple:
         """
-        Automatically assigns causal mechanisms based on the dataset and fits the model.
+        Attach the given mechanisms and fit them.
 
-        Parameters:
-        -----------
-        dataset : DataFrame
-            The dataset used to automatically assign and fit causal mechanisms.
-
-        Returns:
-        --------
-        Tuple
-            A tuple containing:
-            - A summary of the automatic assignment process.
-            - An evaluation summary of the model fit.
-        """
-        dataset = self.apply_processing(dataset=dataset,
-                                        processing=self.pre_processing)
-
-        summary_auto_assignment = assign_causal_mechanisms(
-            causal_model=self.causal_model,
-            based_on=dataset[list(self.direct_graph.nodes)],
-            quality=AssignmentQuality.BETTER,
-            override_models=True
-        )
-
-        # "fit" means "assign" a causal mechanism to the causal relationship
-        evaluation_summary = gcm.fit(
-            causal_model=self.causal_model,
-            data=dataset,
-            return_evaluation_summary=True
-        )
-        return summary_auto_assignment, evaluation_summary
-
-    def custom_fit(self, dataset: DataFrame,
-                   causal_mechanisms: Dict[str, Mechanism],
-                   return_evaluation_summary: bool = False) -> Tuple:
-        """
-        Assigns specified mechanisms to variables in the causal model and fits it on the dataset.
-
-        Parameters:
-        -----------
-        dataset : DataFrame
-            The dataset used for fitting the model.
-
-        causal_mechanisms : Dict[str, Mechanism]
-            A dictionary mapping variable names to their custom causal mechanisms.
-
+        Parameters
+        ----------
+        dataset : DataFrame or None
+            Training data. Pass None when all the mechanisms are probability tables and there is nothing to learn.
+        causal_mechanisms : dict
+            Mechanism of each node.
         return_evaluation_summary : bool
-            Whether to evaluate the fitted model after fitting. Defaults to False because DoWhy's
-            mechanism-level evaluation does not support list-valued generated variables.
+            Evaluate the fitted model. DoWhy cannot evaluate models with list-valued variables.
 
-        Returns:
-        --------
-        Tuple
-            A tuple containing:
-            - None (since no auto-assignment is done).
-            - An evaluation summary of the model fit if requested, otherwise None.
+        Returns
+        -------
+        tuple
+            None and the evaluation (None if not requested), to match the output of `auto_fit`.
         """
-        dataset = self.apply_processing(dataset=dataset,
-                                        processing=self.pre_processing)
+        if dataset is None:
+            dataset = DataFrame(columns=list(self.direct_graph.nodes))
 
         for feature, mechanism in causal_mechanisms.items():
             self.causal_model.set_causal_mechanism(feature, mechanism)
 
-        evaluation_summary = gcm.fit(
-            causal_model=self.causal_model,
-            data=dataset,
-            return_evaluation_summary=False
-        )
-        if return_evaluation_summary:
-            evaluation_summary = self.evaluate_causal_model(dataset=dataset)
+        with seeded(seed):
+            dataset = self.pre_processing.transform(dataset)
+            gcm.fit(self.causal_model, dataset)
+            return None, self.evaluate_causal_model(dataset) if return_evaluation_summary else None
 
-        # summary_auto_assignment cannot be performed with custom causal assignment
-        return None, evaluation_summary
+    # ------------------------------------------------------------------ generation
 
-    def sample(self,
-               interventions: Dict[str, Callable] = None,
-               observed_data: DataFrame = None,
-               elements: int = None,
-               apply_post_processing: bool = True,
-               exclude_post_processing: List[str] = None,
-               fill_missing: Literal["zero", "uniform"] = None,
-               verbose: bool = None) -> DataFrame:
+    def sample(self, interventions: Interventions = None, observed_data: DataFrame = None, elements: int = None,
+               apply_post_processing: bool = True, exclude_post_processing: List[str] = None,
+               fill_missing: Literal["zero", "uniform"] = None, verbose: bool = None,
+               seed: int = None) -> DataFrame:
         """
-        Generates synthetic data from the model, optionally under intervention, and applies post-processing.
+        Draw rows from the model.
 
-        Parameters:
-        -----------
-        interventions : Dict, optional
-            A dictionary of interventions, e.g., {"X": lambda x: value} to simulate do(X=value). Defaults to None.
-
+        Parameters
+        ----------
+        interventions : dict, optional
+            One function per intervened node. `{"X": lambda x: 1}` simulates do(X = 1) and `{"X": lambda x: x + 1}`
+            shifts the value X would have had.
         observed_data : DataFrame, optional
-            A DataFrame containing observed data to apply interventions to. It is ignored when no
-            interventions are provided.
-
-        elements : int
-            The number of samples to generate. Required when no observed data is supplied, and required
-            when `observed_data` is supplied without interventions.
-
+            Rows to intervene on. The descendants of the intervened nodes are drawn again, the other columns stay as
+            observed. Needs `interventions`.
+        elements : int, optional
+            Number of rows to draw. Ignored when `observed_data` is used.
         apply_post_processing : bool
-            Whether to apply registered post-processing functions. Defaults to True.
-
-        exclude_post_processing: List[str], optional
-            A list of column names to exclude from the post-processing. Defaults to None.
-
-        fill_missing: {"zero", "uniform"}, optional
-            Strategy used by `MechanismFromDict` when a parent configuration is missing:
-            - "zero": Assign zero probability to all outcomes.
-            - "uniform": Assign equal probability to all outcomes.
-            Overrides the mechanisms' own setting for this call only. Defaults to None (no override).
-
+            Whether to apply the post-processing functions.
+        exclude_post_processing : list of str, optional
+            Post-processing functions to skip.
+        fill_missing : {"zero", "uniform"}, optional
+            Overrides, for this call only, the `fill_missing` of all the `ConditionalMechanismFromDict` nodes.
         verbose : bool, optional
-            Enables logging of information for missing or unexpected configurations
-            during sampling in `MechanismFromDict`. Same override rule as `fill_missing`.
-        Returns:
-        --------
-        DataFrame
-            A DataFrame containing the synthetic samples (possibly post-processed).
+            Same, for `verbose`.
+        seed : int, optional
+            Makes the result reproducible. The global random state is restored afterwards.
         """
-        if observed_data is None and elements is None:
-            raise ValueError("Either observed_data or elements must be provided.")
-
-        if observed_data is not None and len(observed_data) < 1:
-            raise ValueError("The observed_data must contain at least one sample.")
-
-        if interventions is not None and observed_data is not None and elements is not None:
-            elements = None
-            warnings.warn("Since observed_data is provided, the number of elements will be ignored. ")
-
-        if elements is not None and elements < 1:
-            raise ValueError("The number of elements to generate must be at least one.")
-
-        if interventions is None and observed_data is not None:
-            observed_data = None
-            warnings.warn("Since no interventions are provided, the observed_data will be ignored ")
-            if elements is None or elements < 1:
-                raise ValueError("The number of elements to generate must be provided when no interventions are set.")
-
-        if exclude_post_processing is None:
-            exclude_post_processing = []
-
         if fill_missing not in (None, "zero", "uniform"):
             raise ValueError("fill_missing must be either 'zero' or 'uniform'.")
+        if observed_data is not None and not interventions:
+            warnings.warn("Since no interventions are provided, the observed_data will be ignored.")
+            observed_data = None
+        if observed_data is not None:
+            if elements is not None:
+                warnings.warn("Since observed_data is provided, the number of elements will be ignored.")
+            elements = len(observed_data)
+        if elements is None or elements < 1:
+            raise ValueError("Provide elements >= 1, or a non-empty observed_data together with interventions.")
 
         overrides = {k: v for k, v in (("fill_missing", fill_missing), ("verbose", verbose)) if v is not None}
         mechanisms = [m for _, m in self.causal_model.graph.nodes(data="causal_mechanism")
@@ -279,153 +156,154 @@ class CausalGenerator:
             vars(mechanism).update(overrides)
 
         try:
-            if interventions is None:
-                generated_data = gcm.draw_samples(self.causal_model, num_samples=elements)
-            else:
-                generated_data = gcm.interventional_samples(self.causal_model,
-                                                            num_samples_to_draw=elements,
-                                                            observed_data=observed_data,
-                                                            interventions=interventions)
+            with seeded(seed):
+                data = self._propagate(elements, interventions or {}, observed_data)
+                if apply_post_processing:
+                    data = self.post_processing.transform(data, exclude_post_processing)
         finally:
             for mechanism, values in zip(mechanisms, previous):
                 vars(mechanism).update(values)
+        return data
 
-        if apply_post_processing:
-            synthetic_data = self.apply_processing(dataset=generated_data,
-                                                   processing=self.post_processing,
-                                                   exclude=exclude_post_processing)
-        else:
-            synthetic_data = generated_data
+    def counterfactual(self, observed_data: DataFrame, interventions: Interventions,
+                       seed: int = None) -> DataFrame:
+        """
+        What each observed row would have been under the interventions, everything else being equal.
 
-        return synthetic_data
+        `sample(observed_data=..., interventions=...)` draws the descendants again from scratch. Here the noise that
+        produced each row is first inferred from the row itself (abduction) and then kept fixed, so a value changes
+        only if the intervention gives a reason to change it.
 
-    def sample_and_save(self,
-                        folder: Union[Path, str],
-                        name: str,
-                        add_file_info: bool = True,
+        Categorical and set-valued nodes use the Gumbel-max model. Continuous nodes need an invertible DoWhy mechanism,
+        such as an additive noise model. Pass rows drawn with `apply_post_processing=False` and without a `fill_missing`
+        override: the model has to recognise the values.
+
+        The data alone cannot confirm a counterfactual: other models with the same P(Y | parents) give other answers.
+        """
+        if len(observed_data) == 0:
+            raise ValueError("observed_data must contain at least one row.")
+        if not interventions:
+            raise ValueError("Provide at least one intervention.")
+        with seeded(seed):
+            return self._propagate(len(observed_data), interventions, observed_data, counterfactual=True)
+
+    def _propagate(self, n: int, interventions: Interventions, observed: Optional[DataFrame] = None,
+                   counterfactual: bool = False) -> DataFrame:
+        """
+        Visit the nodes from causes to effects and compute one column for each.
+
+        This replaces `gcm.draw_samples` and `gcm.interventional_samples`, which fail on list-valued columns.
+        """
+        graph = self.causal_model.graph
+        missing = set(interventions) - set(graph.nodes)
+        if missing:
+            raise ValueError(f"Interventions on nodes that are not in the graph: {sorted(missing)}")
+        if observed is not None and (missing := set(graph.nodes) - set(observed.columns)):
+            raise ValueError(f"observed_data lacks the columns {sorted(missing)}")
+
+        affected = set(interventions).union(*(nx.descendants(graph, node) for node in interventions))
+        data = DataFrame(index=range(n)) if observed is None else observed.copy()
+
+        for node in nx.topological_sort(graph):
+            if observed is not None and node not in affected:
+                continue
+            mechanism = self.causal_model.causal_mechanism(node)
+            parents = get_ordered_predecessors(graph, node)
+
+            if (observed is not None and not parents) or (counterfactual and affected.isdisjoint(parents)):
+                values = observed[node].to_numpy()  # nothing changed upstream
+            elif not parents:
+                values = mechanism.draw_samples(n)
+            elif counterfactual:
+                values = counterfactual_values(mechanism, observed[parents].to_numpy(), observed[node].to_numpy(),
+                                               data[parents].to_numpy())
+                if values is None:
+                    raise TypeError(f"The mechanism of '{node}' ({type(mechanism).__name__}) does not support "
+                                    "counterfactuals.")
+            else:
+                values = mechanism.draw_samples(data[parents].to_numpy())
+
+            values = np.asarray(values).reshape(-1)
+            if node in interventions:
+                values = _object_array([interventions[node](value) for value in values])
+            data[node] = _column(values, data.index)
+        return data
+
+    # ------------------------------------------------------------------ saving
+
+    def sample_and_save(self, folder: Union[Path, str], name: str, add_file_info: bool = True,
                         **kwargs) -> DataFrame:
-        """
-        Generates and optionally intervenes in synthetic samples, applies post-processing, and saves to JSON.
-
-        Parameters:
-        -----------
-        folder : Union[Path, str]
-            folder to save the generated data as a JSON file.
-
-        name : str
-            name of the generated data file (without extension).
-
-        interventions : Dict, optional
-            A dictionary specifying interventions (do-operations). Defaults to None.
-
-        observed_data : DataFrame, optional
-            A DataFrame containing observed data to apply the intervention. Defaults to None.
-
-        elements : int
-            Number of samples to generate.
-
-        apply_post_processing : bool
-            Whether to apply post-processing. Defaults to True.
-
-        fill_missing: {"zero", "uniform"}, default="zero"
-            Strategy used by `MechanismFromDict` when a parent configuration is missing:
-            - "zero": Assign zero probability to all outcomes.
-            - "uniform": Assign equal probability to all outcomes.
-
-        verbose : bool, default=False
-            Enables logging of information for missing or unexpected configurations
-            during sampling in `MechanismFromDict`.
-
-        add_file_info: bool
-            Whether to add additional information on the generated dataset. Defaults to True.
-        Returns:
-        --------
-        DataFrame
-            The generated (and saved) dataset.
-        """
+        """Call `sample(**kwargs)`, write the result with `save` and return it."""
         sdt = self.sample(**kwargs)
-
         self.save(sdt=sdt, folder=folder, name=name, add_file_info=add_file_info)
         return sdt
 
-    def save(self, sdt: DataFrame, folder: Union[Path, str], name: str,
-             add_file_info: bool = True):
+    def save(self, sdt: DataFrame, folder: Union[Path, str], name: str, add_file_info: bool = True) -> None:
         """
-        Saves the generated data to a JSON file.
+        Write a dataset to `<folder>/<name>.json`.
 
-        Parameters:
-        -----------
-        sdt : DataFrame
-            The generated synthetic data to be saved.
-
-        folder : Union[Path, str]
-            Path to save the generated data as a JSON file.
-
-        name : str
-            Name of the generated data file (without extension).
-
-        add_file_info: bool
-            Whether to add additional information on the generated dataset. Defaults to True.
+        With `add_file_info` it also writes `<name>_unique_values.json` (how often each value occurs; list items are
+        counted one by one) and `<name>_graph.txt` (the edges of the causal graph).
         """
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
-
-        # Save the DataFrame as JSON
         stem = name.removesuffix(".json")
         sdt.to_json(folder / f"{stem}.json", orient="records", indent=2)
 
         if add_file_info:
-            # Save unique values and their counts
-            unique_values = {}
+            counts = {}
             for col in sdt.columns:
                 try:
-                    unique_values[col] = sdt[col].value_counts().to_dict()
+                    counts[col] = {str(k): int(v) for k, v in sdt[col].explode().value_counts().items()}
                 except TypeError:
-                    print(f"Warning: Column '{col}' contains non-hashable types and will be skipped for "
-                          f"unique value counting.")
+                    warnings.warn(f"Column '{col}' holds values that cannot be counted: skipped.")
 
-            with open(folder / f"{stem}_unique_values.json", "w") as f:
-                json.dump(unique_values, f, indent=2)
+            (folder / f"{stem}_unique_values.json").write_text(
+                json.dumps(counts, indent=2, ensure_ascii=False), encoding="utf-8")
+            (folder / f"{stem}_graph.txt").write_text(
+                "".join(f"{a} -> {b}\n" for a, b in self.direct_graph.edges()), encoding="utf-8")
 
-            # Save the causal graph
-            text_graph = ""
-            for a, b in self.direct_graph.edges():
-                text_graph += f"{a} -> {b}\n"
+    def save_model(self, path: Union[Path, str]) -> None:
+        """
+        Write the fitted generator to a file, so that others can sample from it without the training data.
 
-            with open(folder / f"{stem}_graph.txt", "w") as f:
-                f.write(text_graph)
+        The file is not anonymous. Probability tables hold only frequencies, but `gcm.EmpiricalDistribution` stores
+        the training column as it is, in row order, and some classifiers keep training rows too. Use tables if the
+        data is confidential.
+        """
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(cloudpickle.dumps(self))
 
-        return
+    @classmethod
+    def load_model(cls, path: Union[Path, str]) -> "CausalGenerator":
+        """
+        Read a generator written by `save_model`.
+
+        Loading a pickle runs the code inside it: open only files you trust. Use the same package versions that wrote
+        the file.
+        """
+        model = cloudpickle.loads(Path(path).read_bytes())
+        if not isinstance(model, cls):
+            raise TypeError(f"{path} does not contain a {cls.__name__}.")
+        return model
+
+    # ------------------------------------------------------------------ checks
 
     def evaluate_causal_model(self, dataset: DataFrame):
-        """
-        Evaluates the causal model using the provided dataset.
-
-        Parameters:
-        -----------
-            dataset (DataFrame): The dataset to evaluate the model against.
-
-        """
+        """Compare the fitted model with a dataset, using DoWhy's evaluation."""
         return gcm.evaluate_causal_model(self.causal_model, dataset,
                                          evaluate_causal_mechanisms=False,
                                          evaluate_invertibility_assumptions=False)
 
-    def falsify(self, dataset: DataFrame, permutations: int):
-        """
-        Tests whether the assumed causal structure is consistent with the data using permutation falsification.
+    def falsify(self, dataset: DataFrame, permutations: int, seed: int = None):
+        """Test whether the data contradicts the graph, against `permutations` random node permutations."""
+        with seeded(seed):
+            return falsify_graph(self.direct_graph, n_permutations=permutations, data=dataset, plot_histogram=True)
 
-        Parameters:
-        -----------
-        dataset : DataFrame
-            Dataset used for the falsification test.
 
-        permutations : int
-            Number of permutations used to assess significance.
-
-        Returns:
-        --------
-        dict
-            Results of the falsification test, including test statistics and visual output.
-        """
-        return falsify_graph(self.direct_graph, n_permutations=permutations, data=dataset,
-                             plot_histogram=True)
+def _column(values: ndarray, index: pd.Index) -> pd.Series:
+    """Column with the narrowest type that keeps the values as they are."""
+    if any(value is None for value in values):  # pandas would turn None into NaN, and integers into floats
+        return pd.Series(values, index=index, dtype=object)
+    return pd.Series(values, index=index).infer_objects()
