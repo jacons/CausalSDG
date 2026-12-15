@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "causalsdg-scm"
+dynamic = ["version"]
+description = "Synthetic tabular data from structural causal models, with tools to study fairness"
+readme = "README.md"
+# DoWhy does not support Python 3.14 yet. Without the upper bound pip would pick the old and broken DoWhy 0.8.
+requires-python = ">=3.11,<3.14"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Andrea Iommi", email = "andrea.iommi@phd.unipi.it" }]
+keywords = ["synthetic-data", "causal-inference", "structural-causal-models", "fairness", "counterfactuals", "dowhy"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "cloudpickle>=3.0",
+    "dowhy>=0.14",
+    "lightgbm>=4.5",
+    "matplotlib>=3.9",
+    "networkx>=3.3",
+    "numpy>=2.1",
+    "pandas>=2.2.3",
+    "scikit-learn>=1.6",
+    "scipy>=1.15",
+]
+
+[project.optional-dependencies]
+notebook = ["jupyter>=1.1"]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/jacons/CausalSDG"
+Issues = "https://github.com/jacons/CausalSDG/issues"
+Paper = "https://arxiv.org/abs/2511.16204"
+Dataset = "https://www.kaggle.com/datasets/jaconsx/synthetic-job-offer-and-curricula"
+
+[tool.setuptools]
+packages = ["causal_sdg"]
+
+[tool.setuptools.dynamic]
+version = { attr = "causal_sdg.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "causal_sdg"]
+addopts = "--doctest-modules"

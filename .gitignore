@@ -1,6 +1,7 @@
 # Project-specific
 /others/aequitas_2025.zip
 example/synthetic_example*
+example/data/
 
 # IDE / tooling
 /.idea/
@@ -16,6 +17,8 @@ env/
 build/
 dist/
 *.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
 
 # macOS
 .DS_Store

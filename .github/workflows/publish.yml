@@ -1,0 +1,20 @@
+name: Publish to PyPI
+
+# Runs when a GitHub Release is published. It uses PyPI Trusted Publishing, so the repository stores no token.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run build
+      - uses: pypa/gh-action-pypi-publish@release/v1
