@@ -1,0 +1,21 @@
+# Project-specific
+/others/aequitas_2025.zip
+example/synthetic_example*
+
+# IDE / tooling
+/.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Packaging / build
+build/
+dist/
+*.egg-info/
+
+# macOS
+.DS_Store
