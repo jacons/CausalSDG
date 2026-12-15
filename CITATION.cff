@@ -1,0 +1,34 @@
+cff-version: 1.2.0
+title: CausalSDG
+message: If you use this software, please cite the paper below.
+type: software
+authors:
+  - given-names: Andrea
+    family-names: Iommi
+    orcid: https://orcid.org/0009-0007-8337-3695
+repository-code: https://github.com/jacons/CausalSDG
+license: MIT
+preferred-citation:
+  type: conference-paper
+  title: Causal Synthetic Data Generation in Recruitment
+  authors:
+    - given-names: Andrea
+      family-names: Iommi
+      orcid: https://orcid.org/0009-0007-8337-3695
+    - given-names: Antonio
+      family-names: Mastropietro
+      orcid: https://orcid.org/0000-0002-8823-0163
+    - given-names: Riccardo
+      family-names: Guidotti
+      orcid: https://orcid.org/0000-0002-2827-7613
+    - given-names: Anna
+      family-names: Monreale
+      orcid: https://orcid.org/0000-0001-8541-0284
+    - given-names: Salvatore
+      family-names: Ruggieri
+      orcid: https://orcid.org/0000-0002-1917-6087
+  collection-title: "AEQUITAS 2025: Workshop on Fairness and Bias in AI"
+  conference:
+    name: "AEQUITAS 2025, co-located with ECAI 2025, Bologna, Italy"
+  year: 2025
+  url: https://arxiv.org/abs/2511.16204
