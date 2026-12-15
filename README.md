@@ -1,5 +1,7 @@
 # CausalSDG
 
+![CausalSDG: gender affects working hours and sector affects skills; each column of the generated table is a node of the graph](https://raw.githubusercontent.com/jacons/CausalSDG/main/assets/banner.png)
+
 Generate synthetic tabular data from a causal graph.
 
 You describe which variable causes which, and give each variable a probability table or a model learned from data.
